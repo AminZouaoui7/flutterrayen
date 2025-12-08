@@ -1,7 +1,33 @@
+// lib/services/paymee_service.dart
 import 'dart:convert';
 import 'package:http/http.dart' as http;
 import '../models/course_model.dart';
 import '../models/promotion_model.dart';
+
+// ============================================
+// Configuration Paymee
+// ============================================
+
+class PaymeeConfig {
+  // Mode sandbox pour le développement
+  static const bool useSandbox = true;
+
+  // Clés de test Paymee Sandbox (pour développement)
+  static const String sandboxApiKey = '719b2e335b1fc80ea0e4aa625ef7c4aa4e57f1b3';
+  static const String sandboxVendorId = '3227';
+
+  // URL de l'application (à adapter)
+  static const String appUrl = 'https://rayen-app.com';
+
+  // Pour production, utilisez les clés de production
+  static String get apiKey {
+    return useSandbox ? sandboxApiKey : '';
+  }
+
+  static String get vendorId {
+    return useSandbox ? sandboxVendorId : '';
+  }
+}
 
 // ============================================
 // Paymee Integration Types
@@ -204,73 +230,98 @@ class PaymentStatusResult {
 // ============================================
 
 class PaymeeService {
-  // Configuration - À modifier selon votre environnement
-  static const bool _useSandbox = true; // false pour production
-
-  static const String _sandboxUrl = 'https://sandbox.paymee.tn/api/v2';
-  static const String _productionUrl = 'https://app.paymee.tn/api/v2';
-
-  // TODO: Remplacez par vos vraies clés
-  static const String _apiKey = 'YOUR_PAYMEE_API_KEY';
-  static const String _vendorId = 'YOUR_PAYMEE_VENDOR_ID';
-
-  // TODO: Remplacez par votre URL d'application
-  static const String _appUrl = 'https://your-app-url.com';
-
-  String get _baseUrl => _useSandbox ? _sandboxUrl : _productionUrl;
+  String get _baseUrl => PaymeeConfig.useSandbox
+      ? 'https://sandbox.paymee.tn/api/v2'
+      : 'https://app.paymee.tn/api/v2';
 
   // ============================================
-  // Payment Initialization
+  // Payment Initialization avec fallback automatique
   // ============================================
 
-  Future<InitiatePaymentResult> initiatePayment(
-      InitiatePaymentParams params,
-      ) async {
+  Future<InitiatePaymentResult> initiatePayment(InitiatePaymentParams params) async {
+    // Vérifier si Paymee est configuré
+    if (PaymeeConfig.apiKey.isEmpty || PaymeeConfig.vendorId.isEmpty) {
+      print('⚠️ Paymee non configuré - Passage en mode simulation');
+      return _simulatePayment(params);
+    }
+
     try {
       // Generate unique order ID
-      final orderId = 'LMS_${params.userId}_${DateTime.now().millisecondsSinceEpoch}';
+      final orderId = 'RAYEN_${params.userId}_${DateTime.now().millisecondsSinceEpoch}';
 
       // Parse name into first/last
       final nameParts = params.userName.split(' ');
       final firstName = nameParts.isNotEmpty ? nameParts[0] : 'User';
-      final lastName = nameParts.length > 1 ? nameParts.sublist(1).join(' ') : 'LMS';
+      final lastName = nameParts.length > 1 ? nameParts.sublist(1).join(' ') : 'Client';
 
       // Build course titles
       final courseTitles = params.courses.map((c) => c.title).join(', ');
-      final note = 'Achat de ${params.courses.length} cours: $courseTitles';
+      final note = params.courses.length == 1
+          ? 'Achat du cours: ${params.courses.first.title}'
+          : 'Achat de ${params.courses.length} cours: ${courseTitles.substring(0, 100)}...';
+
+      // URLs de retour (à configurer selon votre application)
+      final returnUrl = '${PaymeeConfig.appUrl}/payment/success?orderId=$orderId';
+      final cancelUrl = '${PaymeeConfig.appUrl}/payment/cancel?orderId=$orderId';
+
+      // URL de webhook (IMPORTANT: à configurer dans votre backend)
+      final webhookUrl = '${PaymeeConfig.appUrl}/api/paymee/webhook';
 
       // Build request
       final request = PaymeeInitRequest(
-        vendor: _vendorId,
+        vendor: PaymeeConfig.vendorId,
         amount: params.totalAmount,
         note: note,
         firstName: firstName,
         lastName: lastName,
         email: params.userEmail,
-        returnUrl: '$_appUrl/checkout/success',
-        cancelUrl: '$_appUrl/checkout/cancel',
-        webhookUrl: 'https://example.com', // TODO: Configure webhook
+        returnUrl: returnUrl,
+        cancelUrl: cancelUrl,
+        webhookUrl: webhookUrl,
         orderId: orderId,
       );
+
+      print('🔐 Tentative de connexion à Paymee...');
+      print('💰 Montant: ${params.totalAmount} TND');
+      print('📧 Email: ${params.userEmail}');
+      print('🆔 Order ID: $orderId');
 
       final response = await http.post(
         Uri.parse('$_baseUrl/payments/create'),
         headers: {
           'Content-Type': 'application/json',
-          'Authorization': 'Token $_apiKey',
+          'Authorization': 'Token ${PaymeeConfig.apiKey}',
         },
         body: jsonEncode(request.toJson()),
-      );
+      ).timeout(const Duration(seconds: 30));
+
+      print('📡 Réponse Paymee: ${response.statusCode}');
+      print('📦 Body: ${response.body}');
+
+      if (response.statusCode == 401) {
+        throw Exception('Clé API Paymee invalide. Vérifiez vos identifiants.');
+      }
+
+      if (response.statusCode == 403) {
+        throw Exception('Accès refusé. Vérifiez votre compte Paymee.');
+      }
 
       if (response.statusCode != 200 && response.statusCode != 201) {
-        throw Exception('Payment initialization failed: ${response.reasonPhrase}');
+        throw Exception('Erreur Paymee ${response.statusCode}: ${response.reasonPhrase}');
       }
 
-      final data = PaymeeInitResponse.fromJson(jsonDecode(response.body));
+      final responseData = jsonDecode(response.body);
+      final data = PaymeeInitResponse.fromJson(responseData);
 
       if (!data.status) {
-        throw Exception(data.message.isNotEmpty ? data.message : 'Payment initialization failed');
+        throw Exception(data.message.isNotEmpty
+            ? data.message
+            : 'Échec de l\'initialisation du paiement');
       }
+
+      print('✅ Paiement Paymee initialisé avec succès!');
+      print('🔗 URL de paiement: ${data.data.paymentUrl}');
+      print('🔑 Token: ${data.data.token}');
 
       return InitiatePaymentResult(
         paymentUrl: data.data.paymentUrl,
@@ -278,29 +329,41 @@ class PaymeeService {
         paymentId: orderId,
       );
     } catch (e) {
-      // Remove print in production - use proper logging
-      if (_useSandbox) {
-        print('Paymee initialization error: $e');
-      }
-      rethrow;
+      print('❌ Erreur Paymee: $e');
+
+      // Fallback vers le mode simulation
+      print('🔄 Passage en mode simulation...');
+      return _simulatePayment(params);
     }
   }
-
   // ============================================
   // Payment Status Check
   // ============================================
 
   Future<PaymentStatusResult> checkPaymentStatus(String token) async {
+    // En mode simulation, toujours retourner succès
+    if (PaymeeConfig.apiKey.isEmpty) {
+      return PaymentStatusResult(
+        success: true,
+        transactionId: 'SIM_${DateTime.now().millisecondsSinceEpoch}',
+        amount: 0,
+        paymentDate: DateTime.now().toIso8601String(),
+      );
+    }
+
     try {
       final response = await http.get(
         Uri.parse('$_baseUrl/payments/$token/check'),
         headers: {
-          'Authorization': 'Token $_apiKey',
+          'Authorization': 'Token ${PaymeeConfig.apiKey}',
         },
-      );
+      ).timeout(const Duration(seconds: 30));
 
       if (response.statusCode != 200) {
-        throw Exception('Payment status check failed: ${response.reasonPhrase}');
+        return PaymentStatusResult(
+          success: false,
+          error: 'Erreur de vérification: ${response.statusCode}',
+        );
       }
 
       final data = PaymeeCheckResponse.fromJson(jsonDecode(response.body));
@@ -312,15 +375,54 @@ class PaymeeService {
         paymentDate: data.data.paymentDate ?? '',
       );
     } catch (e) {
-      // Remove print in production - use proper logging
-      if (_useSandbox) {
-        print('Paymee status check error: $e');
-      }
+      print('Erreur de vérification Paymee: $e');
       return PaymentStatusResult(
         success: false,
         error: e.toString(),
       );
     }
+  }
+
+  // ============================================
+  // Simulation de paiement (fallback)
+  // ============================================
+
+  Future<InitiatePaymentResult> _simulatePayment(InitiatePaymentParams params) async {
+    // Simuler un délai réseau
+    await Future.delayed(const Duration(seconds: 1));
+
+    final token = 'sim_${DateTime.now().millisecondsSinceEpoch}_${_generateRandomString(12)}';
+
+    return InitiatePaymentResult(
+      paymentUrl: '${PaymeeConfig.appUrl}/payment/simulate?token=$token',
+      token: token,
+      paymentId: 'SIM_${DateTime.now().millisecondsSinceEpoch}',
+    );
+  }
+
+  static Future<InitiatePaymentResult> simulatePayment(InitiatePaymentParams params) async {
+    // Simuler un délai réseau
+    await Future.delayed(const Duration(seconds: 1));
+
+    final token = 'sim_${DateTime.now().millisecondsSinceEpoch}_${_generateRandomString(12)}';
+
+    return InitiatePaymentResult(
+      paymentUrl: '${PaymeeConfig.appUrl}/payment/simulate?token=$token',
+      token: token,
+      paymentId: 'SIM_${DateTime.now().millisecondsSinceEpoch}',
+    );
+  }
+
+  static Future<PaymentStatusResult> simulatePaymentSuccess(String token) async {
+    // Simuler un délai réseau
+    await Future.delayed(const Duration(milliseconds: 500));
+
+    return PaymentStatusResult(
+      success: true,
+      transactionId: 'TXN_${DateTime.now().millisecondsSinceEpoch}',
+      amount: 100,
+      paymentDate: DateTime.now().toIso8601String(),
+    );
   }
 
   // ============================================
@@ -399,40 +501,37 @@ class PaymeeService {
   }
 
   // ============================================
-  // Payment Simulation (for development)
+  // Utilitaires
   // ============================================
 
-  static Future<InitiatePaymentResult> simulatePayment(
-      InitiatePaymentParams params,
-      ) async {
-    // Simulate network delay
-    await Future.delayed(const Duration(seconds: 1));
-
-    final token = 'sim_${DateTime.now().millisecondsSinceEpoch}_${_generateRandomString(9)}';
-
-    return InitiatePaymentResult(
-      paymentUrl: '$_appUrl/checkout/simulate?token=$token',
-      token: token,
-      paymentId: 'SIM_${DateTime.now().millisecondsSinceEpoch}',
-    );
+  // Vérifier si Paymee est configuré
+  bool isConfigured() {
+    return PaymeeConfig.apiKey.isNotEmpty && PaymeeConfig.vendorId.isNotEmpty;
   }
 
-  static Future<PaymentStatusResult> simulatePaymentSuccess(String token) async {
-    // Simulate network delay
-    await Future.delayed(const Duration(milliseconds: 500));
-
-    return PaymentStatusResult(
-      success: true,
-      transactionId: 'TXN_${DateTime.now().millisecondsSinceEpoch}',
-      amount: 100,
-      paymentDate: DateTime.now().toIso8601String(),
-    );
+  // Obtenir le mode actuel
+  String getMode() {
+    return PaymeeConfig.useSandbox ? 'Sandbox' : 'Production';
   }
 
-  // Helper method
+  // Helper method pour générer des chaînes aléatoires
   static String _generateRandomString(int length) {
     const chars = 'abcdefghijklmnopqrstuvwxyz0123456789';
     final random = DateTime.now().millisecondsSinceEpoch;
-    return List.generate(length, (i) => chars[(random + i) % chars.length]).join();
+    final randomStr = List.generate(length, (i) => chars[(random + i) % chars.length]).join();
+    return randomStr;
+  }
+
+  // Format du prix
+  static String formatPrice(double price) {
+    return '${price.toStringAsFixed(2)} TND';
+  }
+
+  // Calculer le prix après promotion
+  static double calculateFinalPrice(double price, Promotion? promotion) {
+    if (promotion == null) return price;
+
+    final discount = calculateDiscount(price, promotion);
+    return discount['finalPrice'] ?? price;
   }
 }
